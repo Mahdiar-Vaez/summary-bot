@@ -103,6 +103,7 @@ class OpenRouterSummarizerProvider:
         mode: str = "chat",
         language: str = "fa",
         web_context: str | None = None,
+        user_profile: str | None = None,
     ) -> SummaryResult:
         norm_lang = normalize_language(language, f"{question}\n{chat_history}")
         system_prompt, user_prompt = build_chat_qa_prompt(
@@ -113,11 +114,12 @@ class OpenRouterSummarizerProvider:
             mode=mode,
             language=norm_lang,
             web_context=web_context,
+            user_profile=user_profile,
         )
         return await self._generate(
             system_prompt,
             user_prompt,
             norm_lang,
-            temperature=0.7,
-            max_tokens=1200,
+            temperature=0.5,
+            max_tokens=1000,
         )

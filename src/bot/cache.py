@@ -15,11 +15,26 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from src.services.summarizer.prompts import (
+    _contains_sensitive_infra,
+    sanitize_sensitive_text,
+)
+
 logger = logging.getLogger(__name__)
 
 MAX_CHAT_HISTORY_PER_CHAT = 250
-MAX_SESSION_TURNS_PER_CHAT = 20
+MAX_SESSION_TURNS_PER_CHAT = 12
+MAX_PERSISTED_SESSIONS = 300
 MAX_PERSISTED_FEEDBACKS = 500
+MAX_USER_MEMORIES = 2000
+MAX_GLOBAL_MEMORY_FACTS = 5
+MAX_CHAT_MEMORY_NOTES = 4
+MAX_CHAT_SCOPES_PER_USER = 10
+MAX_MEMORY_FACT_LEN = 110
+MAX_MEDIA_CONTEXTS = 60
+MAX_MEDIA_RAW_BYTES = 2 * 1024 * 1024
+MAX_TOTAL_REMINDERS = 500
+MAX_REMINDERS_PER_USER = 10
 CHAT_RATE_LIMIT_MAX_REQUESTS = 5
 CHAT_RATE_LIMIT_WINDOW_SECONDS = 300
 
@@ -37,6 +52,24 @@ class TranscriptEntry:
     tts_used: bool = False
     transcript_used: bool = False
     fb_id: str | None = None
+
+
+@dataclass(slots=True)
+class MediaContextEntry:
+    """Cached image/PDF/document/URL context for follow-up inline actions and Q&A."""
+
+    media_id: str
+    chat_id: str
+    media_kind: str
+    title: str
+    text_content: str
+    summary: str
+    language: str
+    created_at: float
+    mime_type: str = ""
+    raw_bytes: bytes | None = None
+    is_scanned_pdf: bool = False
+    used_actions: set[str] | None = None
 
 
 @dataclass(slots=True)
@@ -80,6 +113,10 @@ class TranscriptCache:
         admin_config_path: Path | str | None = None,
         admin_chat_id: int | None = None,
         users_stats_path: Path | str | None = None,
+        user_memory_path: Path | str | None = None,
+        chat_sessions_path: Path | str | None = None,
+        reminders_path: Path | str | None = None,
+        release_state_path: Path | str | None = None,
         rate_limit_max_requests: int = CHAT_RATE_LIMIT_MAX_REQUESTS,
         rate_limit_window_seconds: int = CHAT_RATE_LIMIT_WINDOW_SECONDS,
     ) -> None:
@@ -92,6 +129,10 @@ class TranscriptCache:
         self.feedback_path = Path(feedback_path) if feedback_path else None
         self.admin_config_path = Path(admin_config_path) if admin_config_path else None
         self.users_stats_path = Path(users_stats_path) if users_stats_path else None
+        self.user_memory_path = Path(user_memory_path) if user_memory_path else None
+        self.chat_sessions_path = Path(chat_sessions_path) if chat_sessions_path else None
+        self.reminders_path = Path(reminders_path) if reminders_path else None
+        self.release_state_path = Path(release_state_path) if release_state_path else None
         self._admin_chat_id: int | None = admin_chat_id
 
         self._store: OrderedDict[str, TranscriptEntry] = OrderedDict()
@@ -102,14 +143,22 @@ class TranscriptCache:
         self._chat_rate_windows: OrderedDict[str, deque[float]] = OrderedDict()
         self._prompt_message_ids: OrderedDict[str, int] = OrderedDict()
         self._vibe_pickers: OrderedDict[str, tuple[str, list[str]]] = OrderedDict()
+        self._media_contexts: OrderedDict[str, MediaContextEntry] = OrderedDict()
         self._feedbacks: OrderedDict[str, FeedbackEntry] = OrderedDict()
         self._users_stats: dict[str, dict[str, Any]] = {}
         self._chats_stats: dict[str, dict[str, Any]] = {}
+        self._user_memories: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._reminders: list[dict[str, Any]] = []
+        self._release_state: dict[str, Any] = {"announced_versions": {}}
 
         self._load_chat_history()
+        self._load_chat_sessions()
         self._load_feedbacks()
         self._load_admin_config()
         self._load_users_stats()
+        self._load_user_memories()
+        self._load_reminders()
+        self._load_release_state()
 
     def _load_json_safe(self, path: Path | None) -> Any:
         if path is None or not path.exists():
@@ -181,6 +230,65 @@ class TranscriptCache:
             for chat_key, entries in self._chat_history.items()
         }
         self._save_json_safe(self.persistence_path, payload, compact=True)
+
+    def _load_chat_sessions(self) -> None:
+        raw = self._load_json_safe(self.chat_sessions_path)
+        if not isinstance(raw, dict):
+            return
+        for chat_key, turns in list(raw.items())[-MAX_PERSISTED_SESSIONS:]:
+            if not isinstance(turns, list):
+                continue
+            q: deque[tuple[str, str, str]] = deque(maxlen=MAX_SESSION_TURNS_PER_CHAT)
+            for item in turns[-MAX_SESSION_TURNS_PER_CHAT:]:
+                if isinstance(item, list) and len(item) == 3:
+                    q.append((str(item[0]), str(item[1]), str(item[2])))
+            if q:
+                self._chat_sessions[str(chat_key)] = q
+
+    def _save_chat_sessions(self) -> None:
+        payload = {
+            chat_key: [list(turn) for turn in turns]
+            for chat_key, turns in self._chat_sessions.items()
+        }
+        self._save_json_safe(self.chat_sessions_path, payload, compact=True)
+
+    def _load_user_memories(self) -> None:
+        raw = self._load_json_safe(self.user_memory_path)
+        if not isinstance(raw, dict):
+            return
+        for ukey, rec in list(raw.items())[-MAX_USER_MEMORIES:]:
+            if isinstance(rec, dict):
+                self._user_memories[str(ukey)] = rec
+
+    def _save_user_memories(self) -> None:
+        self._save_json_safe(
+            self.user_memory_path, dict(self._user_memories), compact=True
+        )
+
+    def _load_reminders(self) -> None:
+        raw = self._load_json_safe(self.reminders_path)
+        if not isinstance(raw, list):
+            return
+        self._reminders = [
+            item
+            for item in raw[-MAX_TOTAL_REMINDERS:]
+            if isinstance(item, dict) and item.get("id") and item.get("due_at")
+        ]
+
+    def _save_reminders(self) -> None:
+        self._save_json_safe(
+            self.reminders_path, self._reminders[-MAX_TOTAL_REMINDERS:], compact=True
+        )
+
+    def _load_release_state(self) -> None:
+        raw = self._load_json_safe(self.release_state_path)
+        if isinstance(raw, dict):
+            announced = raw.get("announced_versions")
+            if isinstance(announced, dict):
+                self._release_state = {"announced_versions": dict(announced)}
+
+    def _save_release_state(self) -> None:
+        self._save_json_safe(self.release_state_path, self._release_state)
 
     def _load_feedbacks(self) -> None:
         raw = self._load_json_safe(self.feedback_path)
@@ -534,6 +642,14 @@ class TranscriptCache:
         for vk in expired_voices:
             self._completed_voices.pop(vk, None)
 
+        expired_media = [
+            mk
+            for mk, entry in self._media_contexts.items()
+            if (now - entry.created_at) > self.ttl_seconds
+        ]
+        for mk in expired_media:
+            self._media_contexts.pop(mk, None)
+
     def add_chat_message(
         self,
         chat_id: int | str,
@@ -590,13 +706,16 @@ class TranscriptCache:
         """Store a conversational Q&A turn strictly inside `chat_id`'s isolated session."""
         key = str(chat_id)
         if key not in self._chat_sessions:
-            while len(self._chat_sessions) >= self.max_items:
+            while len(self._chat_sessions) >= MAX_PERSISTED_SESSIONS:
                 self._chat_sessions.popitem(last=False)
             self._chat_sessions[key] = deque(maxlen=MAX_SESSION_TURNS_PER_CHAT)
         else:
             self._chat_sessions.move_to_end(key)
 
-        self._chat_sessions[key].append((user_name, question, answer))
+        self._chat_sessions[key].append(
+            (str(user_name)[:80], str(question)[:600], str(answer)[:1000])
+        )
+        self._save_chat_sessions()
 
     def get_chat_session_turns(
         self, chat_id: int | str
@@ -607,7 +726,347 @@ class TranscriptCache:
 
     def clear_chat_session(self, chat_id: int | str) -> None:
         """Clear ONLY `chat_id`'s interactive Q&A session turns."""
-        self._chat_sessions.pop(str(chat_id), None)
+        if self._chat_sessions.pop(str(chat_id), None) is not None:
+            self._save_chat_sessions()
+
+    # ------------------------------------------------------------------
+    # Scalable Bounded User Memory (Per-User Global + Per-Chat Isolated)
+    # ------------------------------------------------------------------
+
+    def add_user_memory_fact(
+        self,
+        *,
+        user_id: int,
+        fact: str,
+        scope: str = "global",
+        chat_id: int | str | None = None,
+        display_name: str = "",
+        username: str | None = None,
+    ) -> bool:
+        """Persist a short, non-sensitive memory note with strict per-user & LRU bounds."""
+        raw_fact = " ".join(sanitize_sensitive_text(fact or "").split()).strip()
+        if len(raw_fact) < 2 or _contains_sensitive_infra(raw_fact):
+            return False
+        clean_fact = raw_fact[:MAX_MEMORY_FACT_LEN].strip()
+
+        ukey = str(int(user_id))
+        now_iso = datetime.now(timezone.utc).isoformat()
+        rec = self._user_memories.get(ukey)
+        if rec is None:
+            while len(self._user_memories) >= MAX_USER_MEMORIES:
+                self._user_memories.popitem(last=False)
+            rec = {
+                "user_id": int(user_id),
+                "display_name": (display_name or "").strip()[:80],
+                "username": username.lstrip("@").strip() if username else None,
+                "last_seen": now_iso,
+                "global_facts": [],
+                "chat_notes": {},
+            }
+            self._user_memories[ukey] = rec
+        else:
+            self._user_memories.move_to_end(ukey)
+            if display_name:
+                rec["display_name"] = display_name.strip()[:80]
+            if username is not None:
+                rec["username"] = username.lstrip("@").strip() or None
+            rec["last_seen"] = now_iso
+
+        if scope == "chat" and chat_id is not None:
+            ckey = str(chat_id)
+            chat_notes = rec.setdefault("chat_notes", {})
+            notes = list(chat_notes.get(ckey) or [])
+            if any(clean_fact.lower() == n.lower() for n in notes):
+                return False
+            notes.append(clean_fact)
+            if len(notes) > MAX_CHAT_MEMORY_NOTES:
+                notes = notes[-MAX_CHAT_MEMORY_NOTES:]
+            # Keep chat scopes ordered by recency & bounded
+            chat_notes.pop(ckey, None)
+            chat_notes[ckey] = notes
+            while len(chat_notes) > MAX_CHAT_SCOPES_PER_USER:
+                oldest_chat = next(iter(chat_notes))
+                chat_notes.pop(oldest_chat, None)
+        else:
+            facts = list(rec.get("global_facts") or [])
+            if any(clean_fact.lower() == f.lower() for f in facts):
+                return False
+            facts.append(clean_fact)
+            if len(facts) > MAX_GLOBAL_MEMORY_FACTS:
+                facts = facts[-MAX_GLOBAL_MEMORY_FACTS:]
+            rec["global_facts"] = facts
+
+        self._save_user_memories()
+        return True
+
+    def build_user_profile_context(
+        self,
+        *,
+        user_id: int | None,
+        chat_id: int | str | None,
+        display_name: str = "",
+        username: str | None = None,
+    ) -> str:
+        """Build a concise (<450 char) prompt context card ONLY when memory facts exist for `(user_id, chat_id)`."""
+        if user_id is None:
+            return ""
+        rec = self._user_memories.get(str(int(user_id)))
+        if not isinstance(rec, dict):
+            return ""
+
+        gfacts = [str(f) for f in (rec.get("global_facts") or []) if f]
+        cnotes = (
+            [
+                str(n)
+                for n in ((rec.get("chat_notes") or {}).get(str(chat_id)) or [])
+                if n
+            ]
+            if chat_id is not None
+            else []
+        )
+        if not gfacts and not cnotes:
+            return ""
+
+        parts: list[str] = []
+        clean_name = " ".join((display_name or rec.get("display_name") or "").split()).strip()[:60]
+        clean_user = (username or rec.get("username") or "").lstrip("@").strip()
+        if clean_name:
+            if clean_user and f"@{clean_user.lower()}" not in clean_name.lower():
+                parts.append(f"نام کاربر: {clean_name} (@{clean_user})")
+            else:
+                parts.append(f"نام کاربر: {clean_name}")
+        if gfacts:
+            parts.append("ترجیحات/اطلاعات ثابت: " + "؛ ".join(gfacts[:MAX_GLOBAL_MEMORY_FACTS]))
+        if cnotes:
+            parts.append("کار/موضوع اخیر در همین چت: " + "؛ ".join(cnotes[:MAX_CHAT_MEMORY_NOTES]))
+
+        joined = "\n".join(parts).strip()
+        return sanitize_sensitive_text(joined[:450])
+
+    def get_user_memory_summary(
+        self, *, user_id: int, chat_id: int | str | None = None
+    ) -> dict[str, Any]:
+        """Return ONLY `user_id`'s global facts and `chat_id`-scoped notes (for /memory UI)."""
+        rec = self._user_memories.get(str(int(user_id))) or {}
+        cnotes = (
+            list((rec.get("chat_notes") or {}).get(str(chat_id)) or [])
+            if chat_id is not None
+            else []
+        )
+        return {
+            "display_name": rec.get("display_name") or "",
+            "username": rec.get("username"),
+            "global_facts": list(rec.get("global_facts") or []),
+            "chat_notes": cnotes,
+            "total_chats_tracked": len(rec.get("chat_notes") or {}),
+        }
+
+    def clear_user_memory(
+        self, *, user_id: int, chat_id: int | str | None = None
+    ) -> bool:
+        """Clear either `chat_id` notes or entire user memory cleanly."""
+        ukey = str(int(user_id))
+        rec = self._user_memories.get(ukey)
+        if not rec:
+            return False
+        if chat_id is not None:
+            chat_notes = rec.get("chat_notes") or {}
+            removed = chat_notes.pop(str(chat_id), None)
+            if removed is None:
+                return False
+            self._save_user_memories()
+            return True
+        self._user_memories.pop(ukey, None)
+        self._save_user_memories()
+        return True
+
+    # ------------------------------------------------------------------
+    # Media / Document / URL Follow-Up Context Cache
+    # ------------------------------------------------------------------
+
+    def put_media_context(
+        self,
+        *,
+        chat_id: int | str,
+        media_kind: str,
+        title: str,
+        text_content: str,
+        summary: str,
+        language: str = "fa",
+        mime_type: str = "",
+        raw_bytes: bytes | None = None,
+        is_scanned_pdf: bool = False,
+    ) -> str:
+        """Store bounded multimodal/document/URL extraction context for 1-tap actions & replies."""
+        self._evict_expired()
+        while len(self._media_contexts) >= MAX_MEDIA_CONTEXTS:
+            self._media_contexts.popitem(last=False)
+
+        media_id = uuid.uuid4().hex[:10]
+        capped_bytes = (
+            raw_bytes
+            if raw_bytes is not None and len(raw_bytes) <= MAX_MEDIA_RAW_BYTES
+            else None
+        )
+        self._media_contexts[media_id] = MediaContextEntry(
+            media_id=media_id,
+            chat_id=str(chat_id),
+            media_kind=media_kind,
+            title=(title or "")[:120],
+            text_content=sanitize_sensitive_text(text_content or "")[:12_000],
+            summary=sanitize_sensitive_text(summary or "")[:3000],
+            language=language,
+            created_at=time.monotonic(),
+            mime_type=mime_type,
+            raw_bytes=capped_bytes,
+            is_scanned_pdf=is_scanned_pdf,
+            used_actions=set(),
+        )
+        return media_id
+
+    def get_media_context(self, media_id: str) -> MediaContextEntry | None:
+        """Retrieve cached media/document/URL context if present and unexpired."""
+        self._evict_expired()
+        entry = self._media_contexts.get(media_id)
+        if entry is not None:
+            self._media_contexts.move_to_end(media_id)
+        return entry
+
+    # ------------------------------------------------------------------
+    # Persistent Reminders
+    # ------------------------------------------------------------------
+
+    def add_reminder(
+        self,
+        *,
+        chat_id: int | str,
+        user_id: int | None,
+        user_name: str,
+        username: str | None,
+        text: str,
+        due_at_utc: datetime,
+    ) -> tuple[bool, str]:
+        """Schedule a persistent reminder with per-user & global capacity limits."""
+        clean_text = " ".join(sanitize_sensitive_text(text or "").split()).strip()[:240]
+        if not clean_text or _contains_sensitive_infra(clean_text):
+            return False, "متن یادآور معتبر نیست."
+
+        if len(self._reminders) >= MAX_TOTAL_REMINDERS:
+            return False, "ظرفیت کل یادآورهای سیستم موقتاً پر است."
+        if user_id is not None:
+            active_for_user = sum(
+                1 for r in self._reminders if r.get("user_id") == int(user_id)
+            )
+            if active_for_user >= MAX_REMINDERS_PER_USER:
+                return (
+                    False,
+                    f"هر کاربر حداکثر می‌تواند {MAX_REMINDERS_PER_USER} یادآور فعال هم‌زمان داشته باشد.",
+                )
+
+        if due_at_utc.tzinfo is None:
+            due_at_utc = due_at_utc.replace(tzinfo=timezone.utc)
+        entry = {
+            "id": uuid.uuid4().hex[:8],
+            "chat_id": str(chat_id),
+            "user_id": int(user_id) if user_id is not None else None,
+            "user_name": (user_name or "کاربر").strip()[:60],
+            "username": username.lstrip("@").strip() if username else None,
+            "text": clean_text,
+            "due_at": due_at_utc.astimezone(timezone.utc).isoformat(),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self._reminders.append(entry)
+        self._save_reminders()
+        return True, entry["id"]
+
+    def pop_due_reminders(self, now_utc: datetime | None = None) -> list[dict[str, Any]]:
+        """Atomically pop and persist removal of all reminders due on or before `now_utc`."""
+        ref = now_utc or datetime.now(timezone.utc)
+        if ref.tzinfo is None:
+            ref = ref.replace(tzinfo=timezone.utc)
+        due: list[dict[str, Any]] = []
+        remaining: list[dict[str, Any]] = []
+        for item in self._reminders:
+            try:
+                dt = datetime.fromisoformat(str(item.get("due_at", "")))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            if dt <= ref:
+                due.append(item)
+            else:
+                remaining.append(item)
+        if len(remaining) != len(self._reminders):
+            self._reminders = remaining
+            self._save_reminders()
+        return due
+
+    def list_user_reminders(
+        self, *, user_id: int, chat_id: int | str | None = None
+    ) -> list[dict[str, Any]]:
+        """Return active reminders belonging to `user_id` sorted soonest first."""
+        items = [
+            r
+            for r in self._reminders
+            if r.get("user_id") == int(user_id)
+            and (chat_id is None or str(r.get("chat_id")) == str(chat_id))
+        ]
+        items.sort(key=lambda r: str(r.get("due_at", "")))
+        return items
+
+    def cancel_reminder(self, *, reminder_id: str, user_id: int) -> bool:
+        """Cancel a reminder ONLY if owned by `user_id`."""
+        before = len(self._reminders)
+        self._reminders = [
+            r
+            for r in self._reminders
+            if not (r.get("id") == reminder_id and r.get("user_id") == int(user_id))
+        ]
+        if len(self._reminders) != before:
+            self._save_reminders()
+            return True
+        return False
+
+    # ------------------------------------------------------------------
+    # Version Announcement State & Target Chat Discovery
+    # ------------------------------------------------------------------
+
+    def has_announced_version(self, version: str) -> bool:
+        """Return True if `version` release announcement has already been broadcast."""
+        announced = self._release_state.get("announced_versions") or {}
+        return str(version) in announced
+
+    def mark_version_announced(self, version: str, stats: dict[str, Any]) -> None:
+        """Record completed release broadcast metadata for `version`."""
+        announced = self._release_state.setdefault("announced_versions", {})
+        announced[str(version)] = {
+            "at": datetime.now(timezone.utc).isoformat(),
+            **stats,
+        }
+        self._save_release_state()
+
+    def get_broadcast_chats(
+        self, *, include_private: bool = True
+    ) -> list[tuple[str, str, str]]:
+        """Return unique `(chat_id, chat_type, title)` tuples across recorded stats & history."""
+        discovered: dict[str, tuple[str, str]] = {}
+        for cid, info in self._chats_stats.items():
+            ctype = str(info.get("chat_type") or "private").lower()
+            if not include_private and ctype == "private":
+                continue
+            discovered[str(cid)] = (ctype, str(info.get("title") or cid))
+
+        for cid in self._chat_history:
+            if str(cid) not in discovered:
+                inferred_type = "supergroup" if str(cid).startswith("-100") else (
+                    "group" if str(cid).startswith("-") else "private"
+                )
+                if not include_private and inferred_type == "private":
+                    continue
+                discovered[str(cid)] = (inferred_type, str(cid))
+
+        return [(cid, ctype, title) for cid, (ctype, title) in discovered.items()]
 
     def check_and_consume_chat_rate_limit(
         self, chat_id: int | str, *, now: float | None = None

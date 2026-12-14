@@ -63,37 +63,76 @@ class SummarizerManager:
         mode: str = "chat",
         language: str = "fa",
         web_context: str | None = None,
+        user_profile: str | None = None,
     ) -> SummaryResult:
         """Try each provider in order to generate an isolated chat Q&A or personality response."""
 
         def _invoke(p: SummarizerProvider) -> Awaitable[SummaryResult]:
             sig = inspect.signature(p.chat)
-            accepts_web = "web_context" in sig.parameters or any(
+            has_varkw = any(
                 param.kind == inspect.Parameter.VAR_KEYWORD
                 for param in sig.parameters.values()
             )
+            accepts_web = "web_context" in sig.parameters or has_varkw
+            accepts_profile = "user_profile" in sig.parameters or has_varkw
+
+            kwargs: dict[str, object] = {
+                "chat_history": chat_history,
+                "session_turns": session_turns,
+                "question": question,
+                "asker_name": asker_name,
+                "mode": mode,
+                "language": language,
+            }
             if accepts_web:
-                return p.chat(
-                    chat_history=chat_history,
-                    session_turns=session_turns,
-                    question=question,
-                    asker_name=asker_name,
-                    mode=mode,
-                    language=language,
-                    web_context=web_context,
-                )
-            effective_q = (
-                f"{question}\n\n[نتایج جست‌وجوی وب]:\n{web_context}"
-                if web_context
-                else question
-            )
-            return p.chat(
-                chat_history=chat_history,
-                session_turns=session_turns,
-                question=effective_q,
-                asker_name=asker_name,
-                mode=mode,
-                language=language,
-            )
+                kwargs["web_context"] = web_context
+            elif web_context:
+                kwargs["question"] = f"{question}\n\n[نتایج ابزارها]:\n{web_context}"
+
+            if accepts_profile:
+                kwargs["user_profile"] = user_profile
+            elif user_profile:
+                kwargs["question"] = f"[پروفایل کاربر]: {user_profile}\n\n{kwargs['question']}"
+
+            return p.chat(**kwargs)  # type: ignore[arg-type]
 
         return await self._run_chain(_invoke)
+
+    async def analyze_media(
+        self,
+        *,
+        data: bytes,
+        mime_type: str,
+        prompt: str,
+        language: str = "fa",
+        system_prompt: str | None = None,
+    ) -> SummaryResult:
+        """Try multimodal-capable providers (e.g. Gemini) in order to analyze an image or PDF."""
+        errors: list[str] = []
+        media_providers = [p for p in self.providers if hasattr(p, "analyze_media")]
+        if not media_providers:
+            raise ProviderChainExhaustedError(["No multimodal vision/PDF provider configured"])
+
+        for provider in media_providers:
+            try:
+                result = await provider.analyze_media(  # type: ignore[attr-defined]
+                    data=data,
+                    mime_type=mime_type,
+                    prompt=prompt,
+                    language=language,
+                    system_prompt=system_prompt,
+                )
+                cleaned = result.summary.strip()
+                if not cleaned:
+                    raise ProviderError("Provider returned empty media analysis")
+                return SummaryResult(
+                    summary=cleaned,
+                    language=result.language,
+                    provider=result.provider,
+                )
+            except Exception as exc:  # noqa: BLE001
+                safe_exc = redact_secrets(str(exc))
+                logger.warning("Multimodal provider %s failed: %s", provider.name, safe_exc)
+                errors.append(f"{provider.name}: {safe_exc}")
+
+        raise ProviderChainExhaustedError(errors)

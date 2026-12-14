@@ -171,3 +171,97 @@ def build_vibe_target_keyboard(
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_media_action_keyboard(
+    media_id: str,
+    language: str = "fa",
+    *,
+    used_actions: set[str] | None = None,
+    show_feedback: bool = False,
+    fb_id: str | None = None,
+) -> InlineKeyboardMarkup | None:
+    """Create 1-tap action buttons for analyzed photos, PDFs, documents, and URLs."""
+    used = used_actions or set()
+    if language == "fa":
+        kp_label = "📋 نکات کلیدی"
+        ex_label = "📖 جزئیات و متن"
+        tts_label = "🔊 نسخه صوتی"
+    else:
+        kp_label = "📋 Key Points"
+        ex_label = "📖 Extract Details"
+        tts_label = "🔊 Audio Summary"
+
+    action_row: list[InlineKeyboardButton] = []
+    if "keypoints" not in used:
+        action_row.append(
+            InlineKeyboardButton(text=kp_label, callback_data=f"docact:{media_id}:keypoints")
+        )
+    if "extract" not in used:
+        action_row.append(
+            InlineKeyboardButton(text=ex_label, callback_data=f"docact:{media_id}:extract")
+        )
+    if "tts" not in used:
+        action_row.append(
+            InlineKeyboardButton(text=tts_label, callback_data=f"docact:{media_id}:tts")
+        )
+
+    rows: list[list[InlineKeyboardButton]] = []
+    if action_row:
+        rows.append(action_row)
+    if show_feedback and fb_id:
+        rows.append(build_feedback_row(fb_id, language=language))
+
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
+def build_memory_keyboard(
+    user_id: int,
+    *,
+    has_chat_notes: bool = False,
+    has_global: bool = False,
+) -> InlineKeyboardMarkup | None:
+    """Create memory management buttons owned strictly by `user_id`."""
+    rows: list[list[InlineKeyboardButton]] = []
+    if has_chat_notes:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🧹 پاک‌کردن حافظه همین چت",
+                    callback_data=f"mem:chat:{user_id}",
+                )
+            ]
+        )
+    if has_global or has_chat_notes:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🗑️ پاک‌کردن کل حافظه من",
+                    callback_data=f"mem:all:{user_id}",
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
+def build_reminders_keyboard(
+    reminders: list[dict],
+    user_id: int,
+) -> InlineKeyboardMarkup | None:
+    """Create cancel buttons for active user reminders."""
+    rows: list[list[InlineKeyboardButton]] = []
+    for rem in reminders[:6]:
+        rid = str(rem.get("id") or "")
+        preview = str(rem.get("text") or "").strip()
+        if len(preview) > 22:
+            preview = preview[:21] + "…"
+        if rid:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"❌ لغو: {preview}",
+                        callback_data=f"rem:del:{rid}:{user_id}",
+                    )
+                ]
+            )
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None

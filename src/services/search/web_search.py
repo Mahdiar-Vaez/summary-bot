@@ -75,6 +75,12 @@ _IR_MARKET_TRIGGERS = (
     ("geram18", ("طلا", "۱۸ عیار", "18 عیار", "گرم طلا", "gold"), "طلای ۱۸ عیار"),
     ("sekee", ("سکه", "امامی", "coin"), "سکه امامی"),
     ("price_dollar_rl", ("دلار", "ارز", "dollar", "usd"), "دلار آزاد"),
+    ("price_eur", ("یورو", "eur", "euro"), "یورو"),
+)
+_CRYPTO_TRIGGERS = (
+    ("bitcoin", ("بیت کوین", "بیت‌کوین", "btc", "bitcoin"), "بیت‌کوین (BTC)"),
+    ("ethereum", ("اتریوم", "eth", "ethereum"), "اتریوم (ETH)"),
+    ("tether", ("تتر", "usdt", "tether", "کریپتو", "ارز دیجیتال"), "تتر (USDT)"),
 )
 
 _USER_AGENT = (
@@ -240,8 +246,41 @@ class WebSearchService:
                 logger.debug("TGJU fetch skipped for %s: %s", slug, exc)
                 return None
 
-        rows = await asyncio.gather(*(_fetch_slug(s, l) for s, l in selected[:3]))
+        rows = await asyncio.gather(*(_fetch_slug(s, l) for s, l in selected[:4]))
         return [r for r in rows if r]
+
+    async def _fetch_crypto_market(self, query: str) -> list[str]:
+        lowered = (query or "").lower()
+        selected = [
+            (cid, label)
+            for cid, triggers, label in _CRYPTO_TRIGGERS
+            if any(t in lowered for t in triggers)
+        ]
+        if not selected and any(kw in lowered for kw in ("کریپتو", "ارز دیجیتال", "crypto")):
+            selected = _CRYPTO_TRIGGERS[:2]
+        if not selected:
+            return []
+
+        ids = ",".join(cid for cid, _ in selected)
+        url = f"https://api.coingecko.com/api/v3/simple/price?ids={ids}&vs_currencies=usd"
+        try:
+            resp = await self._get(url, bypass_proxy=False)
+            if resp.status_code != 200:
+                return []
+            payload = resp.json()
+            if not isinstance(payload, dict):
+                return []
+            items: list[str] = []
+            for cid, label in selected:
+                coin = payload.get(cid)
+                if isinstance(coin, dict) and "usd" in coin:
+                    val = coin["usd"]
+                    formatted = f"{val:,.2f}" if isinstance(val, (int, float)) else str(val)
+                    items.append(f"• [نرخ رمزارز] {label}: {formatted} دلار")
+            return items
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("CoinGecko lookup skipped: %s", exc)
+            return []
 
     async def search(self, query: str, language: str = "fa") -> str:
         """Run concurrent lightweight web searches and return sanitized summary bullets."""
@@ -250,21 +289,23 @@ class WebSearchService:
             return ""
 
         encoded = urllib.parse.quote(clean_query)
-        bing_url = f"https://www.bing.com/search?format=rss&q={encoded}"
         if language == "fa":
+            bing_url = f"https://www.bing.com/search?format=rss&setlang=fa&cc=IR&mkt=fa-IR&q={encoded}"
             gnews_url = f"https://news.google.com/rss/search?hl=fa&gl=IR&ceid=IR:fa&q={encoded}"
         else:
+            bing_url = f"https://www.bing.com/search?format=rss&setlang=en&cc=US&mkt=en-US&q={encoded}"
             gnews_url = f"https://news.google.com/rss/search?hl=en-US&gl=US&ceid=US:en&q={encoded}"
 
         tgju_task = self._fetch_tgju_market(clean_query)
-        bing_task = self._fetch_rss_items(bing_url, "Bing", limit=4)
+        crypto_task = self._fetch_crypto_market(clean_query)
+        bing_task = self._fetch_rss_items(bing_url, "Bing", limit=3)
         gnews_task = self._fetch_rss_items(gnews_url, "Google News", limit=3)
 
-        tgju_items, bing_items, gnews_items = await asyncio.gather(
-            tgju_task, bing_task, gnews_task
+        tgju_items, crypto_items, bing_items, gnews_items = await asyncio.gather(
+            tgju_task, crypto_task, bing_task, gnews_task
         )
 
-        combined = [*tgju_items, *bing_items, *gnews_items]
+        combined = [*tgju_items, *crypto_items, *gnews_items, *bing_items]
         if len(combined) < 2:
             wiki_items = await self._fetch_wikipedia_items(clean_query, language, limit=2)
             combined.extend(wiki_items)

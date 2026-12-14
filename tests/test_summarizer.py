@@ -168,12 +168,12 @@ async def test_build_chat_qa_prompt_and_manager_chat_with_fallback():
         mode="chat",
         language="fa",
     )
-    # Verify creator identity, privacy, balanced playful/observant tone, and off-topic + web search rules
+    # Verify creator identity, privacy, polite concise tone, user memory, and multi-tool rules
     assert "مهدیار واعظ" in sys_lookup
     assert "نام سرور/هاست" in sys_lookup or "سرور/هاست" in sys_lookup
-    assert "شیطنت" in sys_lookup
-    assert "استاکر" in sys_lookup
-    assert "[[SEARCH:" in sys_lookup
+    assert "مؤدب" in sys_lookup
+    assert "استاکر" not in sys_lookup
+    assert "[[TOOL:" in sys_lookup
 
     sys_secret, user_secret = build_chat_qa_prompt(
         chat_history=(

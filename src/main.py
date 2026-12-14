@@ -10,10 +10,15 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.types import BotCommand
 
+from src.bot.announcements import broadcast_release_announcement
 from src.bot.cache import TranscriptCache
+from src.bot.formatting import format_telegram_html
 from src.bot.handlers import create_bot_router
 from src.config import Settings
 from src.services.search.web_search import WebSearchService
+from src.services.tools.document_reader import DocumentReaderService
+from src.services.tools.registry import AgentToolRunner
+from src.version import BOT_VERSION
 from src.services.stt.base import STTProvider
 from src.services.stt.cloudflare_stt import CloudflareWhisperProvider
 from src.services.stt.gemini_stt import GeminiAudioSTTProvider
@@ -117,12 +122,9 @@ def build_tts_manager(settings: Settings | None = None) -> TTSManager:
     return TTSManager(providers)
 
 
-def build_dispatcher(settings: Settings) -> Dispatcher:
-    """Create and configure the aiogram Dispatcher."""
-    stt_manager = build_stt_manager(settings)
-    summarizer_manager = build_summarizer_manager(settings)
-    tts_manager = build_tts_manager(settings)
-    cache = TranscriptCache(
+def build_cache(settings: Settings) -> TranscriptCache:
+    """Create and configure persistent bounded TranscriptCache."""
+    return TranscriptCache(
         ttl_seconds=settings.transcript_cache_ttl_seconds,
         max_items=settings.transcript_cache_max_items,
         persistence_path="data/chat_history.json",
@@ -130,18 +132,35 @@ def build_dispatcher(settings: Settings) -> Dispatcher:
         admin_config_path="data/admin_config.json",
         admin_chat_id=settings.admin_chat_id,
         users_stats_path="data/users_stats.json",
+        user_memory_path="data/user_memory.json",
+        chat_sessions_path="data/chat_sessions.json",
+        reminders_path="data/reminders.json",
+        release_state_path="data/release_state.json",
         rate_limit_max_requests=settings.chat_rate_limit_max_requests,
         rate_limit_window_seconds=settings.chat_rate_limit_window_seconds,
     )
+
+
+def build_dispatcher(
+    settings: Settings, *, cache: TranscriptCache | None = None
+) -> Dispatcher:
+    """Create and configure the aiogram Dispatcher."""
+    stt_manager = build_stt_manager(settings)
+    summarizer_manager = build_summarizer_manager(settings)
+    tts_manager = build_tts_manager(settings)
+    active_cache = cache if cache is not None else build_cache(settings)
+    web_search = WebSearchService()
     dp = Dispatcher()
     dp.include_router(
         create_bot_router(
             stt_manager=stt_manager,
             summarizer_manager=summarizer_manager,
-            cache=cache,
+            cache=active_cache,
             tts_manager=tts_manager,
             max_file_size_mb=settings.max_file_size_mb,
-            web_search=WebSearchService(),
+            web_search=web_search,
+            tool_runner=AgentToolRunner(web_search=web_search),
+            doc_reader=DocumentReaderService(),
         )
     )
     return dp
@@ -150,14 +169,15 @@ def build_dispatcher(settings: Settings) -> Dispatcher:
 async def configure_bot_profile(bot: Bot) -> None:
     """Register bot commands, description, and short description on Telegram."""
     short_description = (
-        "🎙️ خلاصه ویس + 💬 خلاصه ۲۵۰ پیام گروه + 😎 چت و شخصیت‌شناسی با @vaez_summary_bot، /ask و /vibe"
+        f"🤖 دستیار هوشمند v{BOT_VERSION}: تحلیل عکس، PDF و لینک + خلاصه ویس/گروه + ابزارهای دقیق و یادآور"
     )
     description = (
-        "🤖 دستیار خلاصه‌ساز ویس و پیام گروه (@vaez_summary_bot)\n\n"
-        "📌 چطور استفاده کنم؟\n"
-        "• 🎙️ خلاصه ویس: در پیوی ویس بفرست، در گروه روی ویس ریپلای بزن و /summary یا @vaez_summary_bot بفرست.\n"
-        "• 💬 خلاصه گروه (تا ۲۵۰ پیام): /chat_summary\n"
-        "• 😎 سوال و چت با بچه‌ها: @vaez_summary_bot سحر چی گفته؟ یا /ask و /vibe نام\n\n"
+        f"🤖 دستیار چندرسانه‌ای و خلاصه‌ساز هوشمند @vaez_summary_bot (نسخه {BOT_VERSION})\n\n"
+        "📌 قابلیت‌های اصلی:\n"
+        "• 🖼️ تحلیل عکس، اسکرین‌شات و رسید (ارسال در پیوی یا ریپلای /ask در گروه)\n"
+        "• 📄 خواندن PDF، فایل متنی و لینک مقالات\n"
+        "• 🎙️ خلاصه ویس و پیام‌های گروه (/summary و /chat_summary)\n"
+        "• 🧰 قیمت لحظه‌ای، آب‌وهوا، ماشین‌حساب، تاریخ شمسی، /memory و /remind\n\n"
         "📖 راهنمای کامل: /help"
     )
     try:
@@ -167,23 +187,31 @@ async def configure_bot_profile(bot: Bot) -> None:
             [
                 BotCommand(
                     command="help",
-                    description="راهنمای کامل و مثال‌های استفاده از همه قابلیت‌ها",
+                    description="راهنمای کامل و مثال‌های نسخه ۱.۱",
+                ),
+                BotCommand(
+                    command="ask",
+                    description="پرسش هوشمند، خواندن لینک و تحلیل عکس/PDF در گروه",
                 ),
                 BotCommand(
                     command="summary",
-                    description="خلاصه‌سازی ویس (با ریپلای) یا انتخاب تعداد پیام",
+                    description="خلاصه ویس یا فایل (با ریپلای) یا پیام‌های اخیر",
                 ),
                 BotCommand(
                     command="chat_summary",
                     description="خلاصه‌سازی ۱۰ تا ۲۵۰ پیام آخر گروه یا چنل",
                 ),
                 BotCommand(
-                    command="ask",
-                    description="پرسیدن سوال درباره حرف‌های بچه‌ها (مثلاً سحر چی گفته؟)",
+                    command="memory",
+                    description="مشاهده یا پاک‌سازی حافظه کاربردی شما",
+                ),
+                BotCommand(
+                    command="remind",
+                    description="ثبت یا مشاهده یادآور زمان‌دار (مثلاً /remind 30m تماس)",
                 ),
                 BotCommand(
                     command="vibe",
-                    description="انتخاب کاربر (@username) یا تحلیل محترمانه سبک گفتگو (/vibe نام)",
+                    description="خلاصه محترمانه سبک گفتگوی اعضای چت",
                 ),
                 BotCommand(
                     command="summary_50",
@@ -194,16 +222,8 @@ async def configure_bot_profile(bot: Bot) -> None:
                     description="خلاصه‌سازی سریع ۱۰۰ پیام آخر",
                 ),
                 BotCommand(
-                    command="summary_150",
-                    description="خلاصه‌سازی سریع ۱۵۰ پیام آخر",
-                ),
-                BotCommand(
-                    command="summary_200",
-                    description="خلاصه‌سازی سریع ۲۰۰ پیام آخر",
-                ),
-                BotCommand(
                     command="reset_chat",
-                    description="پاک‌سازی حافظه گفتگوی تعاملی همین چت",
+                    description="پاک‌سازی حافظه گفتگوی همین چت",
                 ),
                 BotCommand(
                     command="stats",
@@ -215,12 +235,43 @@ async def configure_bot_profile(bot: Bot) -> None:
                 ),
                 BotCommand(
                     command="start",
-                    description="شروع و معرفی سریع ربات",
+                    description="معرفی ربات و شروع کار",
                 ),
             ]
         )
     except Exception as exc:  # noqa: BLE001
         logging.warning("Could not update Telegram bot profile metadata: %s", exc)
+
+
+async def _deliver_due_reminders_once(bot: Bot, cache: TranscriptCache) -> None:
+    """Deliver all reminders due up to now safely."""
+    for rem in cache.pop_due_reminders():
+        chat_raw = rem.get("chat_id")
+        try:
+            chat_id: int | str = int(chat_raw)
+        except (TypeError, ValueError):
+            chat_id = str(chat_raw)
+        username = rem.get("username")
+        mention = f"@{username}" if username else str(rem.get("user_name") or "کاربر")
+        msg_text = format_telegram_html(
+            f"⏰ **یادآور برای {mention}:**\n{rem.get('text', '')}"
+        )
+        try:
+            await bot.send_message(chat_id=chat_id, text=msg_text)
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("Failed to deliver reminder %s to %s: %s", rem.get("id"), chat_id, exc)
+
+
+async def _reminder_worker(bot: Bot, cache: TranscriptCache) -> None:
+    """Background loop checking due reminders every 15 seconds."""
+    while True:
+        try:
+            await _deliver_due_reminders_once(bot, cache)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("Reminder worker iteration error: %s", exc)
+        await asyncio.sleep(15)
 
 
 async def main() -> None:
@@ -252,9 +303,21 @@ async def main() -> None:
     async with bot:
         await bot.delete_webhook(drop_pending_updates=False)
         await configure_bot_profile(bot)
-        dp = build_dispatcher(settings)
-        logging.info("Starting Telegram Voice Summary Bot...")
-        await dp.start_polling(bot)
+        cache = build_cache(settings)
+        dp = build_dispatcher(settings, cache=cache)
+        if settings.auto_announce_release and not cache.has_announced_version(BOT_VERSION):
+            logging.info("Broadcasting v%s release announcement to recorded chats...", BOT_VERSION)
+            await broadcast_release_announcement(bot, cache, version=BOT_VERSION)
+        reminder_task = asyncio.create_task(_reminder_worker(bot, cache))
+        logging.info("Starting Telegram Voice Summary Bot v%s...", BOT_VERSION)
+        try:
+            await dp.start_polling(bot)
+        finally:
+            reminder_task.cancel()
+            try:
+                await reminder_task
+            except asyncio.CancelledError:
+                pass
 
 
 if __name__ == "__main__":

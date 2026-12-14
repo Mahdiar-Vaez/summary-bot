@@ -36,16 +36,24 @@ from src.bot.keyboards import (
     build_chat_summary_count_keyboard,
     build_chat_summary_reply_keyboard,
     build_feedback_keyboard,
+    build_media_action_keyboard,
     build_transcript_keyboard,
     build_vibe_target_keyboard,
+)
+from src.bot.media_handlers import (
+    extract_media_target,
+    handle_media_action_callback,
+    handle_memory_callback,
+    handle_memory_command,
+    handle_remind_callback,
+    handle_remind_command,
+    process_media_request,
 )
 from src.exceptions import FileTooLargeError, ProviderChainExhaustedError
 from src.services.http_utils import redact_secrets
 from src.services.search.web_search import (
     WebSearchService,
-    extract_auto_search_query,
     should_presearch_query,
-    strip_search_directives,
 )
 from src.services.stt.base import normalize_language
 from src.services.stt.manager import STTManager
@@ -55,7 +63,15 @@ from src.services.summarizer.prompts import (
     _trim_history_to_recent_chars,
     sanitize_sensitive_text,
 )
+from src.services.tools.document_reader import DocumentReaderService
+from src.services.tools.registry import (
+    AgentToolRunner,
+    extract_tool_call,
+    strip_tool_directives,
+)
+from src.services.tools.url_reader import UrlReaderService, extract_urls
 from src.services.tts.manager import TTSManager
+from src.version import BOT_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +111,9 @@ _COMMAND_PREFIXES = (
     "/ask",
     "/vibe",
     "/personality",
+    "/memory",
+    "/remind",
+    "/reminders",
     "/reset_chat",
     "/feedbacks",
     "/stats",
@@ -120,8 +139,33 @@ _OUTPUT_TYPE_LABELS = {
     "tts_voice": "🔊 نسخه صوتی خلاصه (TTS)",
     "transcript": "📜 متن کامل ویس",
     "chat_summary": "📊 خلاصه پیام‌های گروه/چنل",
-    "chat_qa": "💬 چت تعاملی و شخصیت‌شناسی",
+    "chat_qa": "💬 گفتگو و دستیار هوشمند",
+    "photo_analysis": "🖼️ تحلیل تصویر",
+    "pdf_analysis": "📄 تحلیل فایل PDF",
+    "document_analysis": "📄 تحلیل سند متنی",
+    "url_analysis": "🔗 خلاصه لینک",
 }
+
+
+def _is_explicit_media_trigger(
+    raw_text: str,
+    bot_username: str | None = None,
+    bot_first_name: str | None = None,
+) -> bool:
+    """Return True when a group photo/document caption explicitly calls the bot."""
+    text = (raw_text or "").strip().lower()
+    if not text:
+        return False
+    first_token = text.split()[0]
+    if any(
+        first_token == cmd or first_token.startswith(f"{cmd}@")
+        for cmd in ("/ask", "/summary", "/summarize", "/خلاصه")
+    ):
+        return True
+    if _mentions_bot(text, bot_username=bot_username, bot_first_name=bot_first_name):
+        return True
+    normalized = " ".join(re.sub(r"[?؟!.،,\-_]+", " ", text).split())
+    return normalized in (_EXACT_TRIGGER_PHRASES | {"تحلیل", "بررسی", "بخوان", "بخون", "توضیح"})
 
 _PERSIAN_DIGIT_MAP = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
@@ -527,30 +571,23 @@ def _enforce_chat_rate_limit(chat_id: int | str, cache: TranscriptCache) -> str 
 
 
 def build_help_text(max_messages: int = MAX_CHAT_SUMMARY_MESSAGES) -> str:
-    """Return comprehensive, structured Persian usage guide for /help."""
+    """Return concise, well-structured Persian usage guide for /help."""
     return (
-        "📖 **راهنمای کامل ربات هوشمند @vaez_summary_bot**\n\n"
-        "۱. 🎙️ **خلاصه‌سازی ویس و فایل صوتی:**\n"
-        "   • **چت خصوصی (پیوی):** ویس را مستقیم برای ربات بفرست تا متنی + صوتی خلاصه‌اش کند.\n"
-        "   • **توی گروه:** روی هر ویسی ریپلای بزن و یکی از این‌ها را بفرست:\n"
-        "     `خلاصه`  |  `/summary`  |  `@vaez_summary_bot`\n"
-        "   • زیر خلاصه دکمه‌های **«🔊 شنیدن خلاصه صوتی»** و **«📜 متن کامل ویس»** هست.\n\n"
-        f"۲. 💬 **خلاصه‌سازی پیام‌های گروه و چنل (تا {max_messages} پیام آخر):**\n"
-        "   • دستور `/chat_summary` را بزن و از دکمه‌های پایین صفحه (`۱۰` تا `۲۰۰` پیام) انتخاب کن.\n"
-        f"   • یا مستقیم عدد بفرست، مثلاً: `/chat_summary 250` یا `/summary_100`.\n\n"
-        f"۳. 😎 **چت و سؤال درباره حرف‌های بچه‌ها یا هر موضوع متفرقه (با حافظه {max_messages} پیام اخیر + سرچ خودکار وب):**\n"
-        "   • **با منشن آیدی ربات:** `@vaez_summary_bot سحر چی گفته؟` یا `@vaez_summary_bot قیمت طلا چنده؟`\n"
-        "   • **با دستور `/ask`:** `/ask مهدی راجع به جلسه چی گفت؟` یا هر سؤال متفرقه و گفتگوی آزاد در گروه و پیوی\n"
-        "   • **با ریپلای:** روی پیام ربات یا یکی از بچه‌ها ریپلای بزن و حرفت را بپرس\n"
-        "   • ⚠️ **نکته مهم:** ربات در گفتگوها فقط به **پیام‌های متنی** گروه دسترسی دارد (نه محتوای ویس‌ها، عکس‌ها، ویدیوها و سایر فایل‌های چندرسانه‌ای؛ برای خلاصه ویس روی خود ویس ریپلای بزنید) و برای موضوعات خارج از چت در صورت نیاز خودکار وب را سرچ می‌کند.\n\n"
-        "۴. 🎭 **تحلیل سبک گفتگو و وایب اعضا (`/vibe`):**\n"
-        "   • `/vibe` از منوی ربات ← نمایش لیست آیدی/نام اعضای فعال برای انتخاب یک نفر (یا همه)\n"
-        "   • `/vibe @username` یا `/vibe مهدی` یا ریپلای روی پیام فرد با `/vibe` ← بررسی تیزبین و خوش‌صحبت سبک پیام‌های همان شخص\n"
-        "   • ⚠️ ربات فقط بر اساس **پیام‌های متنی واقعی** ثبت‌شده در همین چت درباره اعضا نظر می‌دهد و حدس بی‌اساس نمی‌سازد.\n\n"
-        "۵. 🛡️ **سهمیه و حریم خصوصی:**\n"
-        "   • تاریخچه و سشن هر گروه/چت کاملاً از بقیه چت‌ها جداست.\n"
-        "   • برای جلوگیری از شلوغی، در هر گروه/چت حداکثر **۵ درخواست هوشمند در هر ۵ دقیقه** مجاز است.\n"
-        "   • پاک کردن حافظه گفتگوی تعاملی همین چت: `/reset_chat`"
+        f"📖 **راهنمای دستیار هوشمند @vaez_summary_bot (نسخه {BOT_VERSION})**\n\n"
+        "۱. 🖼️ **تحلیل عکس، اسکرین‌شات و `PDF` / فایل متنی:**\n"
+        "   • **در پیوی:** عکس، `PDF` یا فایل (`.txt`, `.md`, `.csv`, `.json`) را مستقیم بفرستید تا خلاصه و دکمه‌های نکات کلیدی آماده شود.\n"
+        "   • **در گروه:** روی عکس یا `PDF` ریپلای بزنید و `/ask` یا `@vaez_summary_bot` و سوالتان را بنویسید.\n\n"
+        "۲. 🔗 **خواندن لینک، سرچ وب و ابزارهای دقیق:**\n"
+        "   • لینک مقاله بفرستید یا در `/ask` قیمت طلا/دلار/رمزارز، آب‌وهوای شهرها، تاریخ شمسی یا محاسبات ریاضی بپرسید.\n\n"
+        "۳. 🎙️ **خلاصه ویس و پیام‌های گروه:**\n"
+        "   • **ویس:** در پیوی مستقیم بفرستید؛ در گروه با ریپلای و `خلاصه`، `/summary` یا `@vaez_summary_bot`.\n"
+        f"   • **پیام‌های گروه (تا {max_messages} پیام):** دستور `/chat_summary` یا `/summary_100`.\n\n"
+        "۴. 🧠 **حافظه کاربردی (`/memory`) و یادآور (`/remind`):**\n"
+        "   • با `/memory` اطلاعات ثبت‌شده درباره کار/ترجیحات خودتان را ببینید یا پاک کنید.\n"
+        "   • با `/remind 30m متن` یا `/remind 21:30 متن` یادآور زمان‌دار ثبت کنید.\n\n"
+        "۵. 🛡️ **نظم و حریم خصوصی:**\n"
+        "   • تحلیل سبک ارتباط در گروه (فقط بر اساس پیام‌های متنی همین چت): `/vibe`\n"
+        "   • پاک‌کردن تاریخچه گفتگوی فعلی: `/reset_chat` (سقف: ۵ درخواست هوشمند در هر ۵ دقیقه)"
     )
 
 
@@ -947,35 +984,35 @@ async def _call_chat_with_optional_web(
     mode: str,
     language: str,
     web_context: str | None = None,
+    user_profile: str | None = None,
 ) -> Any:
-    """Invoke summarizer_manager.chat passing `web_context` cleanly even for minimal mock providers."""
+    """Invoke summarizer_manager.chat passing `web_context` & `user_profile` cleanly."""
     sig = inspect.signature(summarizer_manager.chat)
-    accepts_web = "web_context" in sig.parameters or any(
+    has_varkw = any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
     )
+    accepts_web = "web_context" in sig.parameters or has_varkw
+    accepts_profile = "user_profile" in sig.parameters or has_varkw
+
+    kwargs: dict[str, Any] = {
+        "chat_history": chat_history,
+        "session_turns": session_turns,
+        "question": question,
+        "asker_name": asker_name,
+        "mode": mode,
+        "language": language,
+    }
     if accepts_web:
-        return await summarizer_manager.chat(
-            chat_history=chat_history,
-            session_turns=session_turns,
-            question=question,
-            asker_name=asker_name,
-            mode=mode,
-            language=language,
-            web_context=web_context,
-        )
-    effective_q = (
-        f"{question}\n\n[نتایج جست‌وجوی وب]:\n{web_context}"
-        if web_context
-        else question
-    )
-    return await summarizer_manager.chat(
-        chat_history=chat_history,
-        session_turns=session_turns,
-        question=effective_q,
-        asker_name=asker_name,
-        mode=mode,
-        language=language,
-    )
+        kwargs["web_context"] = web_context
+    elif web_context:
+        kwargs["question"] = f"{question}\n\n[نتایج جست‌وجوی وب]:\n{web_context}"
+
+    if accepts_profile:
+        kwargs["user_profile"] = user_profile
+    elif user_profile:
+        kwargs["question"] = f"[پروفایل کاربر]: {user_profile}\n\n{kwargs['question']}"
+
+    return await summarizer_manager.chat(**kwargs)
 
 
 async def _execute_chat_qa_prompt(
@@ -990,14 +1027,27 @@ async def _execute_chat_qa_prompt(
     *,
     status_updater: Any = None,
     web_search: WebSearchService | None = None,
+    tool_runner: AgentToolRunner | None = None,
 ) -> None:
-    """Run LLM chat/personality inference with optional auto web search and deliver safe HTML output."""
+    """Run polite LLM chat/personality inference with pre-search, URL fetch, multi-tool loop, and user memory."""
     recent_messages = cache.get_recent_chat_messages(chat_id, limit=MAX_CHAT_SUMMARY_MESSAGES)
     chat_history = _trim_history_to_recent_chars(
         "\n".join(f"[{m.sender}]: {m.text}" for m in recent_messages)
     )
     session_turns = cache.get_chat_session_turns(chat_id)
     detected_lang = normalize_language(None, effective_question)
+
+    from_user = getattr(message, "from_user", None)
+    user_id = getattr(from_user, "id", None)
+    username = getattr(from_user, "username", None)
+    user_profile = cache.build_user_profile_context(
+        user_id=user_id,
+        chat_id=chat_id,
+        display_name=asker_name,
+        username=username,
+    )
+
+    runner = tool_runner or AgentToolRunner(web_search=web_search)
 
     logger.info(
         "Executing chat QA: chat_id=%s chat_type=%s mode=%s history_msgs=%d",
@@ -1008,16 +1058,30 @@ async def _execute_chat_qa_prompt(
     )
 
     try:
-        web_context: str | None = None
-        if (
-            detected_mode == "chat"
-            and web_search is not None
-            and should_presearch_query(turn_question)
-        ):
-            fetched = await web_search.search(turn_question, language=detected_lang)
-            if fetched:
-                web_context = fetched
+        observations: list[str] = []
+        found_urls: list[str] = []
+        if detected_mode == "chat":
+            found_urls = extract_urls(effective_question, limit=2)
+            for u in found_urls:
+                url_text = await runner.execute(
+                    "fetch_url",
+                    u,
+                    language=detected_lang,
+                    cache=cache,
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    user_name=asker_name,
+                    username=username,
+                )
+                if url_text:
+                    observations.append(url_text)
 
+            if should_presearch_query(turn_question):
+                fetched = await runner.web_search.search(turn_question, language=detected_lang)
+                if fetched:
+                    observations.append(fetched)
+
+        web_context = "\n\n".join(observations) if observations else None
         result = await _call_chat_with_optional_web(
             summarizer_manager,
             chat_history=chat_history,
@@ -1027,51 +1091,97 @@ async def _execute_chat_qa_prompt(
             mode=detected_mode,
             language=detected_lang,
             web_context=web_context,
+            user_profile=user_profile or None,
         )
 
-        # One-hop LLM-triggered auto-search (`[[SEARCH: ...]]`) if pre-search didn't run
-        if detected_mode == "chat" and web_context is None and web_search is not None:
-            auto_query = extract_auto_search_query(result.summary)
-            if auto_query:
-                logger.info("Auto web search requested for chat_id=%s query=%r", chat_id, auto_query[:80])
-                auto_context = await web_search.search(auto_query, language=detected_lang)
-                fallback_note = (
-                    "(جست‌وجوی وب نتیجه مستقیمی برنگرداند؛ لطفاً با دانش خودت و لحن طبیعی، کوتاه و صادقانه جواب بده.)"
-                )
-                result = await _call_chat_with_optional_web(
-                    summarizer_manager,
-                    chat_history=chat_history,
-                    session_turns=session_turns,
-                    question=effective_question,
-                    asker_name=asker_name,
-                    mode=detected_mode,
-                    language=detected_lang,
-                    web_context=auto_context or fallback_note,
-                )
+        # Up to 2-hop tool execution (`[[TOOL: name | arg]]` or legacy `[[SEARCH: query]]`)
+        seen_calls: set[tuple[str, str]] = set()
+        for _ in range(2):
+            if detected_mode != "chat":
+                break
+            tool_call = extract_tool_call(result.summary)
+            if tool_call is None:
+                break
+            t_name, t_arg = tool_call
+            call_key = (t_name, t_arg.lower())
+            if call_key in seen_calls:
+                break
+            seen_calls.add(call_key)
+            logger.info("Executing tool call for chat_id=%s: %s(%r)", chat_id, t_name, t_arg[:80])
+            obs = await runner.execute(
+                t_name,
+                t_arg,
+                language=detected_lang,
+                cache=cache,
+                chat_id=chat_id,
+                user_id=user_id,
+                user_name=asker_name,
+                username=username,
+            )
+            observations.append(obs if t_name == "search" else f"[نتیجه ابزار {t_name}]: {obs}")
+            combined_obs = "\n\n".join(observations)
+            result = await _call_chat_with_optional_web(
+                summarizer_manager,
+                chat_history=chat_history,
+                session_turns=session_turns,
+                question=effective_question,
+                asker_name=asker_name,
+                mode=detected_mode,
+                language=detected_lang,
+                web_context=combined_obs,
+                user_profile=user_profile or None,
+            )
 
-        cleaned_summary = strip_search_directives(result.summary)
+        cleaned_summary = strip_tool_directives(result.summary)
         if not cleaned_summary:
-            cleaned_summary = "❌ الان نتیجه دقیقی دستم نیومد؛ یکم واضح‌تر بپرس تا دوباره چک کنم!"
+            cleaned_summary = "متأسفانه الان نتیجه دقیقی دریافت نشد؛ لطفاً کمی واضح‌تر بپرسید تا دوباره بررسی کنم."
         safe_reply = sanitize_sensitive_text(cleaned_summary)
-        fb_id = cache.create_feedback_target(
-            output_type="chat_qa",
-            chat_id=chat_id,
-            chat_title=_get_chat_title(message),
-            preview=safe_reply,
-            language=result.language,
-        )
-        fb_keyboard = build_feedback_keyboard(fb_id, language=result.language)
+
+        if found_urls:
+            output_type = "url_analysis"
+            media_id = cache.put_media_context(
+                chat_id=chat_id,
+                media_kind="url",
+                title=found_urls[0],
+                text_content="\n\n".join(observations)[:12_000],
+                summary=safe_reply,
+                language=result.language,
+            )
+            fb_id = cache.create_feedback_target(
+                output_type=output_type,
+                chat_id=chat_id,
+                chat_title=_get_chat_title(message),
+                preview=safe_reply,
+                language=result.language,
+            )
+            reply_markup = build_media_action_keyboard(
+                media_id=media_id,
+                language=result.language,
+                used_actions=set(),
+                show_feedback=True,
+                fb_id=fb_id,
+            )
+        else:
+            fb_id = cache.create_feedback_target(
+                output_type="chat_qa",
+                chat_id=chat_id,
+                chat_title=_get_chat_title(message),
+                preview=safe_reply,
+                language=result.language,
+            )
+            reply_markup = build_feedback_keyboard(fb_id, language=result.language)
+
         if status_updater is not None:
             await _delete_and_send_chunks(
                 origin_message=message,
                 status_msg=status_updater,
                 raw_text=safe_reply,
-                reply_markup=fb_keyboard,
+                reply_markup=reply_markup,
             )
         else:
             chunks = split_telegram_html(safe_reply, max_len=3950)
             for idx, chunk in enumerate(chunks):
-                markup = fb_keyboard if idx == len(chunks) - 1 else None
+                markup = reply_markup if idx == len(chunks) - 1 else None
                 await _safe_reply(message, chunk, reply_markup=markup)
         cache.add_chat_turn(
             chat_id=chat_id,
@@ -1088,7 +1198,7 @@ async def _execute_chat_qa_prompt(
         err_reply = (
             _TOKEN_EXHAUSTED_MESSAGE
             if _is_token_or_quota_error(exc)
-            else "❌ الان مغزم یکم شلوغ شد، چند لحظه دیگه دوباره سوالتو بپرس!"
+            else "متأسفانه الان در پردازش درخواست مشکلی پیش آمد؛ لطفاً چند لحظه بعد دوباره امتحان کنید."
         )
         try:
             if status_updater is not None:
@@ -1112,25 +1222,43 @@ async def handle_chat_interaction(
     mode: str = "chat",
     reply_context: str | None = None,
     web_search: WebSearchService | None = None,
+    tool_runner: AgentToolRunner | None = None,
+    doc_reader: DocumentReaderService | None = None,
+    max_file_size_mb: int = 20,
 ) -> None:
-    """Answer chat or open-ended questions, show /vibe target picker, or chat per isolated session."""
+    """Answer chat, URL, media-reply, or open-ended questions politely & concisely."""
     chat = getattr(message, "chat", None)
     chat_id = getattr(chat, "id", "private")
     raw_text = (getattr(message, "text", None) or getattr(message, "caption", None) or "").strip()
     question = _strip_bot_mention_and_command(raw_text, bot_username=bot_username)
 
+    if mode == "chat" and extract_media_target(message) is not None and getattr(message, "bot", None) is not None:
+        await process_media_request(
+            message=message,
+            bot=message.bot,
+            summarizer_manager=summarizer_manager,
+            cache=cache,
+            doc_reader=doc_reader or DocumentReaderService(),
+            question=question,
+            deliver_fn=_delete_and_send_chunks,
+            edit_error_fn=_delete_and_send_output,
+            rate_limit_fn=_enforce_chat_rate_limit,
+            max_file_size_mb=max_file_size_mb,
+        )
+        return
+
     if mode == "personality" and not question:
         if reply_context:
-            question = "لطفاً شخصیت، حال‌وهوا و سبک گفتگوی فرستنده همین پیام ریپلای‌شده را به‌صورت تیزبین و خوش‌صحبت از روی پیام‌های واقعی خودش در همین چت تحلیل کن."
+            question = "لطفاً سبک گفتگو و نکات مثبت/موضوعی پیام‌های فرستنده همین پیام ریپلای‌شده را به‌صورت محترمانه و کوتاه از روی پیام‌های واقعی خودش در همین چت خلاصه کن."
         else:
             senders = cache.get_recent_chat_senders(chat_id, max_senders=8)
             if not senders:
                 await _safe_reply(
                     message,
                     format_telegram_html(
-                        "📭 هنوز پیامی از بچه‌های این گفتگو ثبت نشده است که تحلیلش کنم.\n\n"
-                        "• بعد از چند پیام در چت، دوباره `/vibe` را بزنید تا لیست یوزرنیم‌ها باز شود.\n"
-                        "• یا مستقیم بنویسید `/vibe @username` یا روی پیام فرد موردنظر ریپلای کرده و `/vibe` بفرستید."
+                        "📭 هنوز پیامی از اعضای این گفتگو ثبت نشده است.\n\n"
+                        "• بعد از چند پیام در چت، دوباره `/vibe` را بزنید تا لیست کاربران باز شود.\n"
+                        "• یا با `/vibe @username` یا ریپلای روی پیام فرد مورد نظر امتحان کنید."
                     ),
                 )
                 return
@@ -1138,22 +1266,22 @@ async def handle_chat_interaction(
             await _safe_reply(
                 message,
                 format_telegram_html(
-                    "🎭 **وایب و سبک گفتگوی کدام کاربر را بررسی کنم؟**\n"
-                    "از لیست زیر یوزرنیم یا نام شخص مورد نظر را انتخاب کنید (یا `/vibe @username` بنویسید / روی پیامش `/vibe` ریپلای کنید):"
+                    "🎭 **سبک گفتگوی کدام عضو را خلاصه کنم؟**\n"
+                    "از لیست زیر یوزرنیم یا نام مورد نظر را انتخاب کنید:"
                 ),
                 reply_markup=build_vibe_target_keyboard(picker_id, senders),
             )
             return
     elif not question and reply_context:
-        question = "لطفاً درباره این پیام با توجه به بافت گفتگو یک توضیح کوتاه و باحال بده."
+        question = "لطفاً درباره این پیام با توجه به بافت گفتگو یک توضیح کوتاه، دقیق و مفید بده."
     elif not question:
         await _safe_reply(
             message,
             format_telegram_html(
-                "😎 پایه‌ام! چه درباره حرف‌های بچه‌های چت، چه هر سؤال متفرقه یا خبر و قیمتی داری بپرس:\n\n"
-                "• مثلاً: `/ask سحر چی گفته؟` یا `@vaez_summary_bot قیمت طلا چنده؟`\n"
-                "• یا روی یک پیام ریپلای کن و بنویس `/ask`\n"
-                "• یا با `/vibe` یوزرنیم یکی از بچه‌ها رو انتخاب کن تا سبک وایبش رو بگم!"
+                "در خدمتم! می‌توانید هر سؤال یا درخواستی بفرستید:\n\n"
+                "• **سؤال از گفتگو:** `/ask سحر درباره جلسه چی گفت؟`\n"
+                "• **لینک، آب‌وهوا، نرخ ارز یا محاسبه:** `@vaez_summary_bot قیمت طلا چنده؟` یا لینک بفرستید\n"
+                "• **تحلیل عکس یا `PDF`:** روی عکس/فایل ریپلای بزنید و `/ask` بنویسید"
             ),
         )
         return
@@ -1181,6 +1309,7 @@ async def handle_chat_interaction(
         summarizer_manager=summarizer_manager,
         cache=cache,
         web_search=web_search,
+        tool_runner=tool_runner,
     )
 
 
@@ -1782,10 +1911,14 @@ def create_bot_router(
     tts_manager: TTSManager | None = None,
     max_file_size_mb: int = 20,
     web_search: WebSearchService | None = None,
+    tool_runner: AgentToolRunner | None = None,
+    doc_reader: DocumentReaderService | None = None,
 ) -> Router:
-    """Create and wire the aiogram Router with all commands, chat Q&A, voice handlers, and callbacks."""
+    """Create and wire the aiogram Router with multimodal, tools, memory, reminders, voice, and feedback."""
     router = Router(name="voice_summary_router")
     search_service = web_search if web_search is not None else WebSearchService()
+    active_tool_runner = tool_runner if tool_runner is not None else AgentToolRunner(web_search=search_service)
+    active_doc_reader = doc_reader if doc_reader is not None else DocumentReaderService()
     bot_identity: dict[str, Any] = {"id": None, "username": None, "first_name": None}
 
     async def _ensure_bot_identity(message: Message) -> None:
@@ -1832,13 +1965,13 @@ def create_bot_router(
 
     async def _send_start_message(message: Message) -> None:
         welcome = (
-            "👋 سلام! من ربات هوشمند خلاصه‌ساز ویس، پیام‌های گروه و هم‌صحبت فان شما هستم.\n\n"
-            "✨ **کارهای اصلی من:**\n"
-            "• 🎙️ خلاصه خودمونی ویس‌ها (پیوی یا ریپلای در گروه با `/summary` و `خلاصه`) + نسخه صوتی\n"
-            f"• 💬 خلاصه ۱۰ تا {MAX_CHAT_SUMMARY_MESSAGES} پیام آخر گروه و چنل با `/chat_summary`\n"
-            "• 😎 چت و سؤال درباره بچه‌ها با `@vaez_summary_bot` یا `/ask`\n"
-            "• 🎭 تحلیل شخصیت و وایب فان بچه‌های گروه با `/vibe`\n\n"
-            "📖 برای دیدن **راهنمای کامل و مثال‌ها** دستور `/help` را بزنید!"
+            f"👋 سلام! من دستیار هوشمند **@vaez_summary_bot (نسخه {BOT_VERSION})** هستم.\n\n"
+            "✨ **کارهایی که براتون انجام می‌دم:**\n"
+            "• 🖼️ **تحلیل عکس و اسکرین‌شات:** عکس بفرستید (یا در گروه ریپلای `/ask` بزنید) تا خلاصه یا متن استخراج شود\n"
+            "• 📄 **بررسی `PDF`، لینک و فایل متنی:** خلاصه‌سازی سریع + پرسش‌وپاسخ\n"
+            "• 🎙️ **خلاصه ویس و پیام‌های گروه:** ویس مستقیم در پیوی، یا `/chat_summary` برای پیام‌های گروه\n"
+            "• 🧰 **ابزارهای کاربردی:** قیمت لحظه‌ای ارز/طلا/کریپتو، آب‌وهوا، ماشین‌حساب، تاریخ شمسی، `/memory` و `/remind`\n\n"
+            "📖 راهنمای سریع همه قابلیت‌ها: `/help`"
         )
         await _safe_reply(message, format_telegram_html(welcome))
 
@@ -1850,7 +1983,7 @@ def create_bot_router(
             _INTERACTIVE_CHAT_COMMANDS
             | _CHAT_SUMMARY_COMMANDS
             | _SUMMARY_COMMANDS
-            | frozenset({"reset_chat", "help", "start"})
+            | frozenset({"reset_chat", "help", "start", "memory", "remind", "reminders"})
         )
         matched = _match_relaxed_command(
             raw_text,
@@ -1864,6 +1997,12 @@ def create_bot_router(
             return True
         if matched == "help":
             await _send_help_message(message)
+            return True
+        if matched == "memory":
+            await handle_memory_command(message, cache, _safe_reply)
+            return True
+        if matched in {"remind", "reminders"}:
+            await handle_remind_command(message, cache, _safe_reply)
             return True
         if matched == "reset_chat":
             chat_id = getattr(getattr(message, "chat", None), "id", "private")
@@ -1883,6 +2022,9 @@ def create_bot_router(
                 mode=mode,
                 reply_context=_extract_and_record_reply_context(message),
                 web_search=search_service,
+                tool_runner=active_tool_runner,
+                doc_reader=active_doc_reader,
+                max_file_size_mb=max_file_size_mb,
             )
             return True
         if matched in _SUMMARY_COMMANDS and extract_voice_target(message) is not None:
@@ -1892,6 +2034,20 @@ def create_bot_router(
                 stt_manager=stt_manager,
                 summarizer_manager=summarizer_manager,
                 cache=cache,
+                max_file_size_mb=max_file_size_mb,
+            )
+            return True
+        if matched in _SUMMARY_COMMANDS and extract_media_target(message) is not None:
+            await process_media_request(
+                message=message,
+                bot=message.bot,
+                summarizer_manager=summarizer_manager,
+                cache=cache,
+                doc_reader=active_doc_reader,
+                question="",
+                deliver_fn=_delete_and_send_chunks,
+                edit_error_fn=_delete_and_send_output,
+                rate_limit_fn=_enforce_chat_rate_limit,
                 max_file_size_mb=max_file_size_mb,
             )
             return True
@@ -2005,6 +2161,14 @@ def create_bot_router(
             lines.append("\nهنوز بازخوردی ثبت نشده است.")
         await message.reply("\n".join(lines))
 
+    @router.message(Command("memory", ignore_case=True))
+    async def cmd_memory(message: Message) -> None:
+        await handle_memory_command(message, cache, _safe_reply)
+
+    @router.message(Command("remind", "reminders", ignore_case=True))
+    async def cmd_remind(message: Message) -> None:
+        await handle_remind_command(message, cache, _safe_reply)
+
     @router.message(Command("vibe", "personality", ignore_case=True))
     async def cmd_vibe(message: Message) -> None:
         await _ensure_bot_identity(message)
@@ -2016,6 +2180,9 @@ def create_bot_router(
             mode="personality",
             reply_context=_extract_and_record_reply_context(message),
             web_search=search_service,
+            tool_runner=active_tool_runner,
+            doc_reader=active_doc_reader,
+            max_file_size_mb=max_file_size_mb,
         )
 
     @router.message(Command("ask", ignore_case=True))
@@ -2029,6 +2196,9 @@ def create_bot_router(
             mode="chat",
             reply_context=_extract_and_record_reply_context(message),
             web_search=search_service,
+            tool_runner=active_tool_runner,
+            doc_reader=active_doc_reader,
+            max_file_size_mb=max_file_size_mb,
         )
 
     @router.message(Command("reset_chat", ignore_case=True))
@@ -2063,6 +2233,7 @@ def create_bot_router(
 
     @router.message(Command("summary", "summarize", "خلاصه", ignore_case=True))
     async def cmd_summary(message: Message) -> None:
+        await _ensure_bot_identity(message)
         if extract_voice_target(message) is not None:
             await process_voice_request(
                 message=message,
@@ -2070,6 +2241,23 @@ def create_bot_router(
                 stt_manager=stt_manager,
                 summarizer_manager=summarizer_manager,
                 cache=cache,
+                max_file_size_mb=max_file_size_mb,
+            )
+        elif extract_media_target(message) is not None:
+            raw_text = (getattr(message, "text", None) or getattr(message, "caption", None) or "").strip()
+            question = _strip_bot_mention_and_command(raw_text, bot_username=bot_identity["username"])
+            if question in _EXACT_TRIGGER_PHRASES:
+                question = ""
+            await process_media_request(
+                message=message,
+                bot=message.bot,
+                summarizer_manager=summarizer_manager,
+                cache=cache,
+                doc_reader=active_doc_reader,
+                question=question,
+                deliver_fn=_delete_and_send_chunks,
+                edit_error_fn=_delete_and_send_output,
+                rate_limit_fn=_enforce_chat_rate_limit,
                 max_file_size_mb=max_file_size_mb,
             )
         else:
@@ -2095,6 +2283,39 @@ def create_bot_router(
                 cache=cache,
                 max_file_size_mb=max_file_size_mb,
             )
+
+    @router.message(F.photo | F.document)
+    async def on_photo_or_document(message: Message) -> None:
+        if _is_disallowed_bot_sender(message):
+            return
+        await _ensure_bot_identity(message)
+        chat_type = getattr(getattr(message, "chat", None), "type", "private")
+        caption = (getattr(message, "caption", None) or getattr(message, "text", None) or "").strip()
+
+        should_handle = (chat_type == "private") or _is_explicit_media_trigger(
+            caption,
+            bot_username=bot_identity["username"],
+            bot_first_name=bot_identity["first_name"],
+        )
+        if not should_handle:
+            record_incoming_chat_message(message, cache)
+            return
+
+        question = _strip_bot_mention_and_command(caption, bot_username=bot_identity["username"])
+        if question.lower() in (_EXACT_TRIGGER_PHRASES | {"تحلیل", "بررسی", "بخوان", "بخون", "توضیح"}):
+            question = ""
+        await process_media_request(
+            message=message,
+            bot=message.bot,
+            summarizer_manager=summarizer_manager,
+            cache=cache,
+            doc_reader=active_doc_reader,
+            question=question,
+            deliver_fn=_delete_and_send_chunks,
+            edit_error_fn=_delete_and_send_output,
+            rate_limit_fn=_enforce_chat_rate_limit,
+            max_file_size_mb=max_file_size_mb,
+        )
 
     @router.message(F.reply_to_message)
     async def on_reply_to_message(message: Message) -> None:
@@ -2146,6 +2367,9 @@ def create_bot_router(
                 bot_username=bot_identity["username"],
                 reply_context=ephemeral_ctx,
                 web_search=search_service,
+                tool_runner=active_tool_runner,
+                doc_reader=active_doc_reader,
+                max_file_size_mb=max_file_size_mb,
             )
             return
 
@@ -2164,6 +2388,28 @@ def create_bot_router(
             )
             return
 
+        if _is_explicit_media_trigger(
+            text,
+            bot_username=bot_identity["username"],
+            bot_first_name=bot_identity["first_name"],
+        ) and extract_media_target(message) is not None:
+            cleaned_q = _strip_bot_mention_and_command(text, bot_username=bot_identity["username"])
+            if cleaned_q.lower() in (_EXACT_TRIGGER_PHRASES | {"تحلیل", "بررسی", "بخوان", "بخون", "توضیح"}):
+                cleaned_q = ""
+            await process_media_request(
+                message=message,
+                bot=message.bot,
+                summarizer_manager=summarizer_manager,
+                cache=cache,
+                doc_reader=active_doc_reader,
+                question=cleaned_q,
+                deliver_fn=_delete_and_send_chunks,
+                edit_error_fn=_delete_and_send_output,
+                rate_limit_fn=_enforce_chat_rate_limit,
+                max_file_size_mb=max_file_size_mb,
+            )
+            return
+
         if should_trigger_chat_interaction(
             message,
             bot_id=bot_identity["id"],
@@ -2177,6 +2423,9 @@ def create_bot_router(
                 bot_username=bot_identity["username"],
                 reply_context=_extract_and_record_reply_context(message),
                 web_search=search_service,
+                tool_runner=active_tool_runner,
+                doc_reader=active_doc_reader,
+                max_file_size_mb=max_file_size_mb,
             )
             return
 
@@ -2244,6 +2493,9 @@ def create_bot_router(
                 cache=cache,
                 bot_username=bot_identity["username"],
                 web_search=search_service,
+                tool_runner=active_tool_runner,
+                doc_reader=active_doc_reader,
+                max_file_size_mb=max_file_size_mb,
             )
             if getattr(getattr(message, "chat", None), "type", None) == "private":
                 record_incoming_chat_message(message, cache, deduplicate_recent=True)
@@ -2262,6 +2514,20 @@ def create_bot_router(
     @router.callback_query(F.data.startswith("vibe:"))
     async def on_vibe_target_button(callback: CallbackQuery) -> None:
         await handle_vibe_callback(callback, summarizer_manager, cache)
+
+    @router.callback_query(F.data.startswith("docact:"))
+    async def on_media_action_button(callback: CallbackQuery) -> None:
+        await handle_media_action_callback(
+            callback, cache, summarizer_manager, tts_manager, _safe_reply
+        )
+
+    @router.callback_query(F.data.startswith("mem:"))
+    async def on_memory_button(callback: CallbackQuery) -> None:
+        await handle_memory_callback(callback, cache)
+
+    @router.callback_query(F.data.startswith("rem:"))
+    async def on_reminder_button(callback: CallbackQuery) -> None:
+        await handle_remind_callback(callback, cache)
 
     @router.callback_query(F.data.startswith("transcript:"))
     async def on_transcript_button(callback: CallbackQuery) -> None:

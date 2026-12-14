@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     chat_rate_limit_max_requests: int = 5
     chat_rate_limit_window_seconds: int = 300
     admin_chat_id: int | None = None
+    auto_announce_release: bool = False
 
     def has_any_stt_provider(self) -> bool:
         """Return True if at least one STT provider has valid credentials."""

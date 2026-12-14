@@ -1278,8 +1278,8 @@ async def test_vibe_dropdown_shows_username_picker_and_trailing_slash_commands(t
     assert "سحر" in llm_calls[-1]["question"] or "@sahar_dev" in llm_calls[-1]["question"]
 
 
-def test_chat_qa_prompt_balances_playfulness_stalker_recall_and_offtopic_search():
-    """Verify FA and EN chat prompts balance playful mischief + observant recall without rudeness, plus off-topic search."""
+def test_chat_qa_prompt_is_polite_concise_memory_and_tool_aware():
+    """Verify FA and EN chat prompts are polite, concise, non-stalker, memory-aware, and expose [[TOOL:]]."""
     from src.services.summarizer.prompts import build_chat_qa_prompt
 
     sys_fa, user_fa = build_chat_qa_prompt(
@@ -1290,13 +1290,15 @@ def test_chat_qa_prompt_balances_playfulness_stalker_recall_and_offtopic_search(
         mode="chat",
         language="fa",
         web_context="• [نرخ TGJU] طلای ۱۸ عیار: 25,178,400 تومان",
+        user_profile="نام کاربر: مهدیار\nترجیحات/اطلاعات ثابت: برنامه‌نویس پایتون",
     )
-    assert "شیطنت" in sys_fa
-    assert "استاکر" in sys_fa
-    assert "گستاخ" in sys_fa  # explicitly avoids rudeness
-    assert "متفرقه" in sys_fa
+    assert "مؤدب" in sys_fa
+    assert "کوتاه" in sys_fa
+    assert "استاکر" not in sys_fa
+    assert "شیطنت" not in sys_fa
     assert "مهدیار واعظ" in sys_fa
     assert "25,178,400 تومان" in user_fa
+    assert "برنامه‌نویس پایتون" in user_fa
 
     sys_en, _ = build_chat_qa_prompt(
         chat_history="[Ali]: deploying at 5pm",
@@ -1306,8 +1308,7 @@ def test_chat_qa_prompt_balances_playfulness_stalker_recall_and_offtopic_search(
         mode="chat",
         language="en",
     )
-    assert "playfully mischievous" in sys_en.lower()
-    assert "stalker-sharp" in sys_en.lower()
-    assert "never rude" in sys_en.lower()
-    assert "[[SEARCH:" in sys_en
+    assert "polite" in sys_en.lower()
+    assert "never sarcastic" in sys_en.lower()
+    assert "[[TOOL:" in sys_en
     assert "Mahdiar Vaez" in sys_en

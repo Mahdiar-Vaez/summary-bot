@@ -34,5 +34,6 @@ class SummarizerProvider(Protocol):
         mode: str = "chat",
         language: str = "fa",
         web_context: str | None = None,
+        user_profile: str | None = None,
     ) -> SummaryResult:
-        """Generate a conversational reply grounded in chat history and optional live web context."""
+        """Generate a conversational reply grounded in chat history, user profile, and optional tool context."""
