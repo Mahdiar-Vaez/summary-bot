@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import inspect
 import logging
 import tempfile
 from datetime import datetime, timezone
@@ -30,11 +31,43 @@ from src.services.summarizer.prompts import (
 )
 from src.services.tools.datetime_calc import get_tehran_tz, parse_reminder_time
 from src.services.tools.document_reader import DocumentReaderService
+from src.services.tools.registry import strip_tool_directives
 from src.services.tts.manager import TTSManager
 
 logger = logging.getLogger(__name__)
 _TEHRAN_TZ = get_tehran_tz()
 _MAX_GEMINI_PDF_BYTES = 10 * 1024 * 1024
+
+
+async def _call_text_chat_with_doc(
+    summarizer_manager: SummarizerManager,
+    *,
+    prompt_text: str,
+    doc_context: str,
+    asker_name: str,
+    language: str,
+    user_profile: str | None = None,
+) -> Any:
+    """Call `summarizer_manager.chat` passing already-extracted document/URL text via `web_context`."""
+    sig = inspect.signature(summarizer_manager.chat)
+    has_varkw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    kwargs: dict[str, Any] = {
+        "chat_history": "",
+        "session_turns": [],
+        "question": prompt_text,
+        "asker_name": asker_name,
+        "mode": "chat",
+        "language": language,
+    }
+    if "web_context" in sig.parameters or has_varkw:
+        kwargs["web_context"] = doc_context
+    else:
+        kwargs["question"] = f"{prompt_text}\n\n[محتوای کامل استخراج‌شده]:\n\"\"\"\n{doc_context}\n\"\"\""
+    if user_profile and ("user_profile" in sig.parameters or has_varkw):
+        kwargs["user_profile"] = user_profile
+    return await summarizer_manager.chat(**kwargs)
 
 
 def extract_media_target(message: Any) -> tuple[str, Any, str, str] | None:
@@ -134,7 +167,7 @@ async def process_media_request(
             display_name=sender_label,
             username=uname,
         )
-        lang = normalize_language(None, question or filename)
+        lang = normalize_language(None, question) if question.strip() else "fa"
         action = "question" if question.strip() else "summary"
 
         extracted_text = ""
@@ -198,17 +231,20 @@ async def process_media_request(
                     page_info=page_info,
                     user_profile=user_profile,
                 )
-                result = await summarizer_manager.chat(
-                    chat_history="",
-                    session_turns=[],
-                    question=f"{sys_p}\n\n{usr_p}\n\nمحتوای استخراج‌شده:\n\"\"\"\n{doc.text}\n\"\"\"",
+                result = await _call_text_chat_with_doc(
+                    summarizer_manager,
+                    prompt_text=(
+                        f"{sys_p}\n\n{usr_p}\n"
+                        "(کل متن فایل در نتایج ابزارها ضمیمه است؛ هرگز دستور [[TOOL:]] برنگردان و مستقیم پاسخ بده.)"
+                    ),
+                    doc_context=doc.text,
                     asker_name=sender_label,
-                    mode="chat",
                     language=lang,
-                    user_profile=user_profile,
+                    user_profile=user_profile or None,
                 )
 
-        safe_summary = sanitize_sensitive_text(result.summary)
+        cleaned_summary = strip_tool_directives(result.summary)
+        safe_summary = sanitize_sensitive_text(cleaned_summary or result.summary)
         media_id = cache.put_media_context(
             chat_id=chat_id,
             media_kind=kind,
@@ -352,15 +388,20 @@ async def handle_media_action_callback(
                 system_prompt=sys_p,
             )
         else:
-            res = await summarizer_manager.chat(
-                chat_history="",
-                session_turns=[],
-                question=f"{sys_p}\n\n{usr_p}\n\nمتن سند:\n\"\"\"\n{entry.text_content}\n\"\"\"",
+            res = await _call_text_chat_with_doc(
+                summarizer_manager,
+                prompt_text=(
+                    f"{sys_p}\n\n{usr_p}\n"
+                    "(متن کامل لینک/سند در نتایج ابزارها آماده است؛ هرگز [[TOOL:]] یا [[SEARCH:]] ننویس و مستقیم بر اساس همین متن پاسخ بده.)"
+                ),
+                doc_context=entry.text_content,
                 asker_name="کاربر",
-                mode="chat",
                 language=entry.language,
             )
-        await safe_reply_fn(msg, format_telegram_html(sanitize_sensitive_text(res.summary)))
+        cleaned_out = strip_tool_directives(res.summary)
+        if not cleaned_out:
+            cleaned_out = entry.summary or entry.text_content[:1200]
+        await safe_reply_fn(msg, format_telegram_html(sanitize_sensitive_text(cleaned_out)))
     except Exception as exc:  # noqa: BLE001
         used.discard(action)
         logger.error("Media follow-up %s failed: %s", action, redact_secrets(str(exc)))

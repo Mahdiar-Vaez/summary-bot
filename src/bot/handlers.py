@@ -1094,8 +1094,8 @@ async def _execute_chat_qa_prompt(
             user_profile=user_profile or None,
         )
 
-        # Up to 2-hop tool execution (`[[TOOL: name | arg]]` or legacy `[[SEARCH: query]]`)
-        seen_calls: set[tuple[str, str]] = set()
+        # Seed pre-fetched URLs so the LLM never re-triggers duplicate fetch_url loops
+        seen_calls: set[tuple[str, str]] = {("fetch_url", u.lower()) for u in found_urls}
         for _ in range(2):
             if detected_mode != "chat":
                 break
@@ -1133,6 +1133,22 @@ async def _execute_chat_qa_prompt(
             )
 
         cleaned_summary = strip_tool_directives(result.summary)
+        if not cleaned_summary and observations:
+            forced = await _call_chat_with_optional_web(
+                summarizer_manager,
+                chat_history=chat_history,
+                session_turns=session_turns,
+                question=(
+                    f"{effective_question}\n\n"
+                    "[دستور قطعی]: اطلاعات در بخش نتایج ابزارها موجود است. بدون هیچ [[TOOL:]] یا [[SEARCH:]]، کوتاه و صادقانه جواب کاربر را بنویس."
+                ),
+                asker_name=asker_name,
+                mode=detected_mode,
+                language=detected_lang,
+                web_context="\n\n".join(observations),
+                user_profile=user_profile or None,
+            )
+            cleaned_summary = strip_tool_directives(forced.summary)
         if not cleaned_summary:
             cleaned_summary = "متأسفانه الان نتیجه دقیقی دریافت نشد؛ لطفاً کمی واضح‌تر بپرسید تا دوباره بررسی کنم."
         safe_reply = sanitize_sensitive_text(cleaned_summary)

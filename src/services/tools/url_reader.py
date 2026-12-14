@@ -149,6 +149,35 @@ class UrlReaderService:
         async with httpx.AsyncClient(timeout=self._timeout, follow_redirects=False) as client:
             return await client.get(url, headers=headers)
 
+    async def _fetch_x_oembed(self, url: str) -> str | None:
+        parsed = urllib.parse.urlsplit(url)
+        host = (parsed.hostname or "").lower()
+        if host not in {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}:
+            return None
+        if "/status/" not in parsed.path:
+            return None
+        clean_x = f"https://x.com{parsed.path}"
+        oembed_url = f"https://publish.twitter.com/oembed?url={urllib.parse.quote(clean_x, safe='')}&omit_script=true"
+        try:
+            resp = await self._fetch_once(oembed_url)
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+            if not isinstance(data, dict):
+                return None
+            author = str(data.get("author_name") or "").strip()
+            author_url = str(data.get("author_url") or "").strip()
+            html_snip = str(data.get("html") or "")
+            tweet_text = " ".join(BeautifulSoup(html_snip, "html.parser").get_text(" ", strip=True).split())
+            if not tweet_text:
+                return None
+            handle = author_url.rstrip("/").rsplit("/", 1)[-1] if author_url else ""
+            byline = f"{author} (@{handle})" if author and handle else (author or handle or "کاربر X")
+            return f"پست X از {byline}:\n{tweet_text}"
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("X oEmbed skipped for %s: %s", url, exc)
+            return None
+
     async def fetch_url(self, url: str) -> str:
         """Validate URL safely, follow at most 3 safe redirects, and return sanitized text."""
         current_url = (url or "").strip()
@@ -156,6 +185,15 @@ class UrlReaderService:
             return "لینک معتبری ارسال نشده است."
 
         try:
+            x_summary = await self._fetch_x_oembed(current_url) if not self._validate_dns else None
+            if self._validate_dns and any(
+                d in (urllib.parse.urlsplit(current_url).hostname or "").lower()
+                for d in ("x.com", "twitter.com")
+            ):
+                ok_pub, _ = await _validate_public_url(current_url)
+                if ok_pub:
+                    x_summary = await self._fetch_x_oembed(current_url)
+
             response: httpx.Response | None = None
             for _ in range(4):
                 if self._validate_dns:
@@ -172,8 +210,13 @@ class UrlReaderService:
                 break
 
             if response is None:
-                return "پاسخی از لینک دریافت نشد."
+                return x_summary or "پاسخی از لینک دریافت نشد."
             if response.status_code != 200:
+                if x_summary:
+                    return sanitize_sensitive_text(
+                        f"محتوای استخراج‌شده از {current_url}:\n{x_summary}\n"
+                        "(توجه: فقط متن اصلی پست X در دسترس است؛ تصاویر یا رشته‌توییت‌های نیازمند ورود ممکن است بارگذاری نشوند.)"
+                    )
                 return f"سایت مقصد خطای HTTP {response.status_code} برگرداند."
 
             raw_bytes = response.content[:_MAX_URL_BODY_BYTES]
@@ -189,9 +232,17 @@ class UrlReaderService:
             else:
                 text = " ".join(decoded.split())[:_MAX_EXTRACTED_CHARS]
 
-            if not text.strip():
+            text = re.sub(r"(?:نمایش رسانه\s*){2,}|(?:Show media\s*){2,}", " ", text)
+            text = re.sub(r"نشان دادن ترجمه", "", text).strip()
+
+            combined_parts = [p for p in (x_summary, text) if p]
+            combined_text = "\n".join(combined_parts).strip()[:_MAX_EXTRACTED_CHARS]
+
+            if not combined_text:
                 return "محتوای متنی قابل خواندنی از این لینک استخراج نشد (ممکن است نیازمند لاگین یا جاوااسکریپت باشد)."
-            return sanitize_sensitive_text(f"محتوای استخراج‌شده از {current_url}:\n{text}")
+            if x_summary and len(text) < 250:
+                combined_text += "\n(نکته: شبکه X اجازه خواندن خودکار متنِ داخل عکس‌ها یا رشته‌توییتِ پشت لاگین را به ربات نمی‌دهد؛ در صورت نیاز اسکرین‌شات پست را بفرستید.)"
+            return sanitize_sensitive_text(f"محتوای استخراج‌شده از {current_url}:\n{combined_text}")
         except Exception as exc:  # noqa: BLE001
             logger.debug("URL fetch failed for %s: %s", current_url, exc)
             return "امکان دریافت یا خواندن این لینک در حال حاضر وجود نداشت."

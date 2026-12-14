@@ -347,7 +347,7 @@ async def test_v11_bot_flows_media_memory_reminders_tools_and_broadcast(tmp_path
                 return SummaryResult(summary="[[TOOL: calc | 125 * 400]]", language="fa", provider="gemini")
             if web_context and "50,000" in web_context:
                 return SummaryResult(summary="نتیجه دقیق برابر **۵۰,۰۰۰** است.", language="fa", provider="gemini")
-            if "محتوای قرارداد" in question:
+            if "محتوای قرارداد" in (web_context or ""):
                 return SummaryResult(summary="خلاصه PDF: این سند درباره قرارداد تستی است.", language="fa", provider="gemini")
             return SummaryResult(summary="پاسخ کوتاه و مؤدبانه!", language="fa", provider="gemini")
 
@@ -570,3 +570,85 @@ async def test_v11_bot_flows_media_memory_reminders_tools_and_broadcast(tmp_path
     bcast_again = await broadcast_release_announcement(fake_bot, cache, version=BOT_VERSION)
     assert bcast_again["skipped"] is True
     assert bcast_again["sent"] == 0
+
+
+@pytest.mark.asyncio
+async def test_url_docact_extract_never_leaks_tool_directive_and_x_oembed(tmp_path: Path):
+    """Verify X/Twitter oEmbed extraction, URL docact button passing web_context, and zero [[TOOL:]] leakage."""
+    from src.bot.media_handlers import handle_media_action_callback
+
+    def x_handler(request: httpx.Request) -> httpx.Response:
+        if "publish.twitter.com/oembed" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "author_name": "Growth Labs",
+                    "author_url": "https://x.com/growthhub_",
+                    "html": "<blockquote><p>How to use game theory to win at life.</p></blockquote>",
+                },
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            text="<html><head><title>X Post</title></head><body><p>نمایش رسانه نمایش رسانه نمایش رسانه</p></body></html>",
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(x_handler)) as client:
+        svc = UrlReaderService(client=client, validate_dns=False)
+        x_text = await svc.fetch_url("https://x.com/growthhub_/status/2131927081634185622?s=46")
+        assert "Growth Labs (@growthhub_)" in x_text
+        assert "How to use game theory to win at life." in x_text
+        assert "نمایش رسانه نمایش رسانه" not in x_text
+
+    # Simulate docact:extract on a stored URL where misbehaving LLM STILL returns [[TOOL: ...]]
+    cache = TranscriptCache()
+    media_id = cache.put_media_context(
+        chat_id=-1009,
+        media_kind="url",
+        title="https://x.com/growthhub_/status/2131927081634185622",
+        text_content="پست X از Growth Labs: How to use game theory to win at life.",
+        summary="این توییت درباره نظریه بازی‌ها برای موفقیت است.",
+        language="fa",
+    )
+
+    seen_kwargs: list[dict] = []
+
+    class NaughtySummarizer:
+        async def chat(
+            self,
+            chat_history,
+            session_turns,
+            question,
+            asker_name,
+            mode="chat",
+            language="fa",
+            web_context=None,
+        ):
+            seen_kwargs.append({"question": question, "web_context": web_context})
+            return SummaryResult(
+                summary="[[TOOL: fetch_url | https://x.com/growthhub_/status/2131927081634185622]]",
+                language="fa",
+                provider="naughty",
+            )
+
+    delivered: list[str] = []
+
+    async def fake_safe_reply(target, text, reply_markup=None, **kwargs):
+        delivered.append(text)
+
+    class DummyCB:
+        data = f"docact:{media_id}:extract"
+        message = SimpleNamespace(chat=SimpleNamespace(id=-1009))
+
+        async def answer(self, *args, **kwargs):
+            return None
+
+    await handle_media_action_callback(
+        DummyCB(), cache, NaughtySummarizer(), None, fake_safe_reply
+    )
+    assert len(seen_kwargs) == 1
+    assert "Growth Labs" in (seen_kwargs[0]["web_context"] or "")
+    assert len(delivered) == 1
+    assert "[[TOOL:" not in delivered[0]
+    assert "نظریه بازی" in delivered[0]
+
